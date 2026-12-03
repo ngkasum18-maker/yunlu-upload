@@ -55,6 +55,17 @@ body {
   }
 }
 
+@media (max-width: 640px), (prefers-reduced-motion: reduce) {
+  .atmosphere {
+    animation: none;
+  }
+
+  .file-card,
+  .photo-card {
+    animation: none;
+  }
+}
+
 .topbar {
   display: flex;
   align-items: center;
@@ -457,6 +468,8 @@ main {
   isolation: isolate;
   animation: pop 0.45s var(--ease) both;
   cursor: pointer;
+  content-visibility: auto;
+  contain-intrinsic-size: 220px;
 }
 
 @keyframes pop {
@@ -744,6 +757,24 @@ main {
   color: color-mix(in srgb, var(--mist) 80%, transparent);
 }
 
+.load-more {
+  display: block;
+  margin: 1.25rem auto 0;
+  border: 1px solid color-mix(in srgb, var(--mist) 40%, transparent);
+  border-radius: 999px;
+  padding: 0.7rem 1.2rem;
+  font-family: var(--font-body);
+  font-size: 0.92rem;
+  font-weight: 600;
+  color: var(--sand);
+  background: rgba(15, 24, 18, 0.55);
+  cursor: pointer;
+}
+
+.load-more[hidden] {
+  display: none;
+}
+
 .lightbox {
   border: 0;
   padding: 0;
@@ -852,6 +883,12 @@ main {
   .file-card .rename-icon {
     width: 0.95rem;
     height: 0.95rem;
+  }
+
+  .file-card .download,
+  .file-card .rename,
+  .file-card .delete {
+    backdrop-filter: none;
   }
 }
 
