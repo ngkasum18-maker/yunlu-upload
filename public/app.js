@@ -24,9 +24,12 @@ const readerClose = document.getElementById("reader-close");
 const filterButtons = document.querySelectorAll(".filter");
 
 const WORD_EXTS = [".doc", ".docx"];
+const PAGE_SIZE = 12;
 let allFiles = [];
 let activeFilter = "all";
 let previewItem = null;
+let galleryShown = 0;
+let imageObserver = null;
 const lightboxRename = document.getElementById("lightbox-rename");
 const readerRename = document.getElementById("reader-rename");
 
@@ -135,7 +138,15 @@ async function recordPreview(id) {
     renderVisitCount(data);
     const item = allFiles.find((entry) => entry.id === id);
     if (item) item.previewCount = data.previewCount;
-    renderGallery();
+    const card = gallery.querySelector(`[data-id="${CSS.escape(id)}"]`);
+    if (card) {
+      const badge = card.querySelector(".preview-count, .preview-badge");
+      if (badge) {
+        badge.textContent = badge.classList.contains("preview-count")
+          ? `預覽 ${data.previewCount} 人次`
+          : `預覽 ${data.previewCount}`;
+      }
+    }
   } catch {
     // ignore analytics failures
   }
@@ -181,11 +192,36 @@ function updateFileCounts() {
   }
 }
 
+function filteredFiles() {
+  return allFiles.filter((item) => activeFilter === "all" || fileKind(item) === activeFilter);
+}
+
+function ensureImageObserver() {
+  if (imageObserver || !("IntersectionObserver" in window)) return;
+  imageObserver = new IntersectionObserver(
+    (entries) => {
+      for (const entry of entries) {
+        if (!entry.isIntersecting) continue;
+        const img = entry.target;
+        const src = img.dataset.src;
+        if (src) {
+          img.src = src;
+          img.removeAttribute("data-src");
+        }
+        imageObserver.unobserve(img);
+      }
+    },
+    { rootMargin: "180px 0px", threshold: 0.01 }
+  );
+}
+
 function renderGallery() {
   gallery.innerHTML = "";
-  const files = allFiles.filter((item) => activeFilter === "all" || fileKind(item) === activeFilter);
+  galleryShown = 0;
+  const files = filteredFiles();
   empty.hidden = files.length > 0;
   updateFileCounts();
+  updateLoadMore();
 
   if (!files.length) {
     empty.textContent =
@@ -194,9 +230,30 @@ function renderGallery() {
         : activeFilter === "photo"
           ? "暫時未有相片。"
           : "暫時未有檔案。試下上載第一個。";
+    return;
   }
 
-  for (const item of files) {
+  appendGalleryPage();
+}
+
+function appendGalleryPage() {
+  const files = filteredFiles();
+  const next = files.slice(galleryShown, galleryShown + PAGE_SIZE);
+  galleryShown += next.length;
+  ensureImageObserver();
+  for (const item of next) appendFileCard(item);
+  updateLoadMore();
+}
+
+function updateLoadMore() {
+  const btn = document.getElementById("load-more");
+  if (!btn) return;
+  const remaining = filteredFiles().length - galleryShown;
+  btn.hidden = remaining <= 0;
+  btn.textContent = remaining > 0 ? `載入更多（仲有 ${remaining} 個）` : "載入更多";
+}
+
+function appendFileCard(item) {
     const kind = fileKind(item);
     const card = document.createElement("article");
     card.className = kind === "document" ? "file-card is-doc" : "file-card is-photo";
@@ -210,9 +267,15 @@ function renderGallery() {
 
     if (kind === "photo") {
       const img = document.createElement("img");
-      img.src = fileUrl(item.url);
       img.alt = displayName;
+      img.decoding = "async";
       img.loading = "lazy";
+      const src = fileUrl(item.url);
+      if (imageObserver) {
+        img.dataset.src = src;
+      } else {
+        img.src = src;
+      }
 
       const caption = document.createElement("p");
       caption.className = "file-name";
@@ -320,7 +383,10 @@ function renderGallery() {
     actions.append(download, rename, del);
     card.appendChild(actions);
     gallery.appendChild(card);
-  }
+    if (imageObserver) {
+      const img = card.querySelector("img[data-src]");
+      if (img) imageObserver.observe(img);
+    }
 }
 
 function openLightbox(item, alt, downloadUrl) {
@@ -346,7 +412,16 @@ function isDocxFile(item) {
 
 async function ensureMammoth() {
   if (window.mammoth?.convertToHtml) return window.mammoth;
-  throw new Error("閱讀器未載入，請刷新頁面再試");
+  await new Promise((resolve, reject) => {
+    const script = document.createElement("script");
+    script.src = "https://cdn.jsdelivr.net/npm/mammoth@1.9.0/mammoth.browser.min.js";
+    script.async = true;
+    script.onload = resolve;
+    script.onerror = () => reject(new Error("閱讀器未載入，請刷新頁面再試"));
+    document.head.appendChild(script);
+  });
+  if (!window.mammoth?.convertToHtml) throw new Error("閱讀器未載入，請刷新頁面再試");
+  return window.mammoth;
 }
 
 async function openDocumentReader(item, displayName, downloadUrl) {
@@ -695,6 +770,11 @@ filterButtons.forEach((btn) => {
     renderGallery();
   });
 });
+
+const loadMoreBtn = document.getElementById("load-more");
+if (loadMoreBtn) {
+  loadMoreBtn.addEventListener("click", () => appendGalleryPage());
+}
 
 async function nativePhotoToFile(photo, prefix = "yunlu") {
   const path = photo?.webPath || photo?.path;
