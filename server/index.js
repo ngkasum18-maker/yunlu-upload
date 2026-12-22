@@ -3,6 +3,10 @@ const multer = require("multer");
 const path = require("path");
 const fs = require("fs");
 const crypto = require("crypto");
+const sharp = require("sharp");
+
+sharp.concurrency(1);
+sharp.cache(false);
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -14,9 +18,19 @@ const UPLOAD_DIR = DATA_DIR;
 const META_FILE = path.join(UPLOAD_DIR, "manifest.json");
 const STATS_FILE = path.join(UPLOAD_DIR, "stats.json");
 const DELETE_PASSWORD = String(process.env.DELETE_PASSWORD || "1014");
+const THUMB_DIR = path.join(UPLOAD_DIR, "thumbs");
+const PREVIEW_DIR = path.join(UPLOAD_DIR, "previews");
+const DERIVED = {
+  thumb: { dir: THUMB_DIR, size: 480, quality: 72 },
+  preview: { dir: PREVIEW_DIR, size: 1600, quality: 80 },
+};
+const derivedJobs = new Map();
 
 if (!fs.existsSync(UPLOAD_DIR)) {
   fs.mkdirSync(UPLOAD_DIR, { recursive: true });
+}
+for (const dir of [THUMB_DIR, PREVIEW_DIR]) {
+  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
 }
 
 const IMAGE_EXTS = new Set([".jpg", ".jpeg", ".png", ".webp", ".gif", ".heic", ".heif"]);
@@ -237,10 +251,17 @@ function listFiles() {
     .map((item) => {
       const ext = path.extname(item.filename || "").toLowerCase();
       const kind = item.kind || kindFrom(item.mimeType || "", ext);
+      const id = encodeURIComponent(fileKey(item) || item.id || "");
       return {
         ...item,
         kind,
         previewCount: Number(views[item.id] || item.previewCount || 0),
+        ...(kind === "document"
+          ? {}
+          : {
+              thumbUrl: `/api/files/${id}/thumb`,
+              previewUrl: `/api/files/${id}/preview`,
+            }),
       };
     })
     .sort((a, b) => b.createdAt - a.createdAt);
@@ -257,6 +278,7 @@ function deleteById(id) {
   }
 
   writeManifest(manifest.filter((entry) => entry.id !== id));
+  removeDerived(item);
   return item;
 }
 
@@ -288,6 +310,100 @@ function fileKey(entry) {
   if (entry?.id) return String(entry.id);
   if (entry?.filename) return path.parse(entry.filename).name;
   return "";
+}
+
+function safeFileId(id) {
+  const value = String(id || "");
+  return /^[A-Za-z0-9._-]+$/.test(value) ? value : "";
+}
+
+function derivedPath(kind, id) {
+  return path.join(DERIVED[kind].dir, `${id}.jpg`);
+}
+
+function removeDerived(item) {
+  const id = safeFileId(fileKey(item) || item.id);
+  if (!id) return;
+  for (const kind of Object.keys(DERIVED)) {
+    const dest = derivedPath(kind, id);
+    if (fs.existsSync(dest)) fs.unlinkSync(dest);
+  }
+}
+
+async function ensureDerived(item, kind) {
+  const id = safeFileId(fileKey(item) || item.id);
+  if (!id || !DERIVED[kind]) {
+    const err = new Error("invalid id");
+    err.code = "EINVAL";
+    throw err;
+  }
+
+  const dest = derivedPath(kind, id);
+  if (fs.existsSync(dest) && fs.statSync(dest).size > 0) return dest;
+
+  const jobKey = `${kind}:${id}`;
+  if (derivedJobs.has(jobKey)) return derivedJobs.get(jobKey);
+
+  const job = (async () => {
+    if (fs.existsSync(dest) && fs.statSync(dest).size > 0) return dest;
+    const src = path.join(UPLOAD_DIR, item.filename);
+    if (!fs.existsSync(src)) {
+      const err = new Error("missing");
+      err.code = "ENOENT";
+      throw err;
+    }
+
+    const spec = DERIVED[kind];
+    const tmp = `${dest}.${process.pid}.${Date.now()}.tmp`;
+    try {
+      await sharp(src, { failOn: "none", limitInputPixels: 100_000_000 })
+        .rotate()
+        .resize({
+          width: spec.size,
+          height: spec.size,
+          fit: "inside",
+          withoutEnlargement: true,
+        })
+        .jpeg({ quality: spec.quality })
+        .toFile(tmp);
+      fs.renameSync(tmp, dest);
+      return dest;
+    } catch (err) {
+      try {
+        if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
+      } catch {
+        // ignore cleanup failure
+      }
+      throw err;
+    }
+  })().finally(() => derivedJobs.delete(jobKey));
+
+  derivedJobs.set(jobKey, job);
+  return job;
+}
+
+function queueThumb(item) {
+  if (!item || item.kind === "document") return;
+  ensureDerived(item, "thumb").catch((err) => {
+    console.warn(`thumb failed for ${item.filename}: ${err.message}`);
+  });
+}
+
+async function backfillThumbs() {
+  const photos = readManifest().filter((item) => {
+    const ext = path.extname(item.filename || "").toLowerCase();
+    const kind = item.kind || kindFrom(item.mimeType || "", ext);
+    return kind !== "document";
+  });
+
+  for (const item of photos) {
+    try {
+      await ensureDerived(item, "thumb");
+    } catch (err) {
+      console.warn(`thumb failed for ${item.filename}: ${err.message}`);
+    }
+  }
+  console.log(`Thumbnails ready for ${photos.length} photos`);
 }
 
 function findManifestIndex(manifest, id) {
@@ -383,6 +499,38 @@ app.use(
 );
 app.use("/uploads", express.static(UPLOAD_DIR));
 
+async function sendDerivedImage(req, res, kind) {
+  const wanted = String(req.params.id || "");
+  const item = listFiles().find((entry) => entry.id === wanted || fileKey(entry) === wanted);
+  if (!item) {
+    return res.status(404).json({ error: "搵唔到檔案" });
+  }
+  if (item.kind === "document") {
+    return res.status(404).json({ error: "呢個唔係相片" });
+  }
+
+  try {
+    const filePath = await ensureDerived(item, kind);
+    res.setHeader("Content-Type", "image/jpeg");
+    res.setHeader("Cache-Control", "public, max-age=604800");
+    return res.sendFile(filePath);
+  } catch (err) {
+    console.warn(`${kind} failed for ${wanted}: ${err.message}`);
+    if (err.code === "ENOENT") {
+      return res.status(404).json({ error: "檔案已唔存在" });
+    }
+    return res.status(500).json({ error: "未能產生預覽" });
+  }
+}
+
+app.get("/api/files/:id/thumb", (req, res) => {
+  sendDerivedImage(req, res, "thumb");
+});
+
+app.get("/api/files/:id/preview", (req, res) => {
+  sendDerivedImage(req, res, "preview");
+});
+
 app.get("/api/files/:id/download", (req, res) => {
   const item = listFiles().find((entry) => entry.id === req.params.id);
   if (!item) {
@@ -411,6 +559,7 @@ app.post("/api/files", upload.array("files", 20), (req, res) => {
 
   const added = files.map(toRecord);
   writeManifest([...added, ...readManifest()]);
+  added.forEach(queueThumb);
   res.status(201).json({ files: added });
 });
 
@@ -456,6 +605,7 @@ app.post("/api/photos", upload.array("photos", 20), (req, res) => {
 
   const added = files.map(toRecord);
   writeManifest([...added, ...readManifest()]);
+  added.forEach(queueThumb);
   res.status(201).json({ photos: added, files: added });
 });
 
@@ -679,4 +829,7 @@ app.use((err, _req, res, _next) => {
 app.listen(PORT, "0.0.0.0", () => {
   console.log(`Yunlu upload running at http://0.0.0.0:${PORT}`);
   console.log(`Data directory: ${UPLOAD_DIR}`);
+  backfillThumbs().catch((err) => {
+    console.warn(`thumbnail backfill failed: ${err.message}`);
+  });
 });

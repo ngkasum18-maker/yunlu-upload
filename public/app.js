@@ -27,6 +27,7 @@ const WORD_EXTS = [".doc", ".docx"];
 let allFiles = [];
 let activeFilter = "all";
 let previewItem = null;
+let imageObserver = null;
 const lightboxRename = document.getElementById("lightbox-rename");
 const readerRename = document.getElementById("reader-rename");
 
@@ -135,7 +136,15 @@ async function recordPreview(id) {
     renderVisitCount(data);
     const item = allFiles.find((entry) => entry.id === id);
     if (item) item.previewCount = data.previewCount;
-    renderGallery();
+    const card = gallery.querySelector(`[data-id="${CSS.escape(id)}"]`);
+    if (card) {
+      const badge = card.querySelector(".preview-count, .preview-badge");
+      if (badge) {
+        badge.textContent = badge.classList.contains("preview-count")
+          ? `預覽 ${data.previewCount} 人次`
+          : `預覽 ${data.previewCount}`;
+      }
+    }
   } catch {
     // ignore analytics failures
   }
@@ -181,11 +190,35 @@ function updateFileCounts() {
   }
 }
 
+function ensureImageObserver() {
+  if (imageObserver || !("IntersectionObserver" in window)) return;
+  imageObserver = new IntersectionObserver(
+    (entries) => {
+      for (const entry of entries) {
+        if (!entry.isIntersecting) continue;
+        const img = entry.target;
+        const src = img.dataset.src;
+        if (src) {
+          img.src = src;
+          img.removeAttribute("data-src");
+        }
+        imageObserver.unobserve(img);
+      }
+    },
+    { rootMargin: "240px 0px", threshold: 0.01 }
+  );
+}
+
 function renderGallery() {
+  if (imageObserver) {
+    imageObserver.disconnect();
+    imageObserver = null;
+  }
   gallery.innerHTML = "";
   const files = allFiles.filter((item) => activeFilter === "all" || fileKind(item) === activeFilter);
   empty.hidden = files.length > 0;
   updateFileCounts();
+  ensureImageObserver();
 
   if (!files.length) {
     empty.textContent =
@@ -210,9 +243,18 @@ function renderGallery() {
 
     if (kind === "photo") {
       const img = document.createElement("img");
-      img.src = fileUrl(item.url);
+      const thumbSrc = fileUrl(item.thumbUrl || item.url);
       img.alt = displayName;
       img.loading = "lazy";
+      img.decoding = "async";
+      img.addEventListener("error", () => {
+        img.removeAttribute("src");
+      });
+      if (imageObserver) {
+        img.dataset.src = thumbSrc;
+      } else {
+        img.src = thumbSrc;
+      }
 
       const caption = document.createElement("p");
       caption.className = "file-name";
@@ -320,12 +362,23 @@ function renderGallery() {
     actions.append(download, rename, del);
     card.appendChild(actions);
     gallery.appendChild(card);
+    if (imageObserver) {
+      const img = card.querySelector("img[data-src]");
+      if (img) imageObserver.observe(img);
+    }
   }
 }
 
 function openLightbox(item, alt, downloadUrl) {
   previewItem = item;
-  lightboxImg.src = fileUrl(item.url || item);
+  const previewSrc = fileUrl(item.previewUrl || item.url || item);
+  const originalSrc = fileUrl(item.url || item);
+  lightboxImg.onerror = () => {
+    if (originalSrc && lightboxImg.getAttribute("src") !== originalSrc) {
+      lightboxImg.src = originalSrc;
+    }
+  };
+  lightboxImg.src = previewSrc;
   lightboxImg.alt = alt;
   if (lightboxName) {
     lightboxName.textContent = alt;
@@ -344,9 +397,64 @@ function isDocxFile(item) {
   return name.endsWith(".docx") || (item.mimeType || "").includes("wordprocessingml");
 }
 
+let mammothLoader = null;
+let readerObjectUrls = [];
+
+function clearReaderUrls() {
+  for (const url of readerObjectUrls) URL.revokeObjectURL(url);
+  readerObjectUrls = [];
+}
+
 async function ensureMammoth() {
   if (window.mammoth?.convertToHtml) return window.mammoth;
-  throw new Error("閱讀器未載入，請刷新頁面再試");
+  if (!mammothLoader) {
+    mammothLoader = new Promise((resolve, reject) => {
+      const script = document.createElement("script");
+      script.src = "https://cdn.jsdelivr.net/npm/mammoth@1.9.0/mammoth.browser.min.js";
+      script.async = true;
+      script.onload = () => resolve(window.mammoth);
+      script.onerror = () => {
+        mammothLoader = null;
+        reject(new Error("閱讀器未載入，請刷新頁面再試"));
+      };
+      document.head.appendChild(script);
+    });
+  }
+  const mammoth = await mammothLoader;
+  if (!mammoth?.convertToHtml) throw new Error("閱讀器未載入，請刷新頁面再試");
+  return mammoth;
+}
+
+async function readerImage(image) {
+  try {
+    const buffer = await image.readAsArrayBuffer();
+    const blob = new Blob([buffer], { type: image.contentType || "image/jpeg" });
+    const bitmap = await createImageBitmap(blob);
+    const maxEdge = 1280;
+    const scale = Math.min(1, maxEdge / Math.max(bitmap.width, bitmap.height, 1));
+    const width = Math.max(1, Math.round(bitmap.width * scale));
+    const height = Math.max(1, Math.round(bitmap.height * scale));
+    const canvas = document.createElement("canvas");
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext("2d");
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(0, 0, width, height);
+    ctx.drawImage(bitmap, 0, 0, width, height);
+    bitmap.close();
+    const out = await new Promise((resolve, reject) => {
+      canvas.toBlob(
+        (result) => (result ? resolve(result) : reject(new Error("encode"))),
+        "image/jpeg",
+        0.82
+      );
+    });
+    const url = URL.createObjectURL(out);
+    readerObjectUrls.push(url);
+    return { src: url };
+  } catch {
+    return { alt: "圖片未能顯示" };
+  }
 }
 
 async function openDocumentReader(item, displayName, downloadUrl) {
@@ -356,6 +464,7 @@ async function openDocumentReader(item, displayName, downloadUrl) {
   }
 
   previewItem = item;
+  clearReaderUrls();
   readerTitle.textContent = displayName;
   readerTitle.title = displayName;
   readerDownload.href = downloadUrl;
@@ -378,7 +487,10 @@ async function openDocumentReader(item, displayName, downloadUrl) {
     const res = await fetch(fileUrl(item.url));
     if (!res.ok) throw new Error("讀取文件失敗");
     const buffer = await res.arrayBuffer();
-    const result = await mammoth.convertToHtml({ arrayBuffer: buffer });
+    const result = await mammoth.convertToHtml(
+      { arrayBuffer: buffer },
+      { convertImage: mammoth.images.imgElement(readerImage) }
+    );
     readerBody.innerHTML = "";
     const article = document.createElement("article");
     article.className = "reader-content";
@@ -413,6 +525,10 @@ if (readerClose) {
 if (reader) {
   reader.addEventListener("click", (e) => {
     if (e.target === reader) reader.close();
+  });
+  reader.addEventListener("close", () => {
+    clearReaderUrls();
+    if (readerBody) readerBody.innerHTML = "";
   });
 }
 if (readerRename) {
