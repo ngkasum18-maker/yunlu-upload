@@ -80,6 +80,8 @@ npx cap open ios   # 需 macOS + Xcode
 | `GET` | `/api/files` | 列出所有檔案 |
 | `POST` | `/api/files` | 上載檔案（`multipart/form-data`，欄位名 `files`） |
 | `GET` | `/api/files/:id/download` | 下載檔案（保留中文檔名） |
+| `GET` | `/api/files/:id/thumb` | 相簿縮圖（避免手機一次過載入原圖） |
+| `GET` | `/api/files/:id/preview` | 相片放大預覽（較細嘅 JPEG） |
 | `POST` | `/api/files/:id/rename` | 改檔名（`{ name }`，無需密碼） |
 | `DELETE` | `/api/files/:id` | 刪除檔案（需密碼 `1014`） |
 | `GET` | `/api/photos` | 只列出相片（相容舊版） |

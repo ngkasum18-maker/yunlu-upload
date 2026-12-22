@@ -1,9 +1,9 @@
-const CACHE = "yunlu-shell-v7";
+const CACHE = "yunlu-shell-v9";
 const SHELL = [
   "/",
   "/index.html",
-  "/styles.css?v=20261031d",
-  "/app.js?v=20261031d",
+  "/styles.css?v=20261222",
+  "/app.js?v=20261222",
   "/manifest.webmanifest",
   "/icons/icon-192.png",
   "/icons/icon-512.png",
